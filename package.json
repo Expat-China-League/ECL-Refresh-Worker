@@ -4,6 +4,7 @@
   "description": "Standalone Railway service that keeps ECL player lzyumi stats up to date",
   "main": "index.js",
   "scripts": {
+    "test": "node --test",
     "start": "node index.js",
     "dev": "node --watch index.js"
   },

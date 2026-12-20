@@ -26,6 +26,7 @@ const crypto = require("node:crypto");
 const http   = require("node:http");
 const axios  = require("axios");
 const { Pool } = require("pg");
+const { createWorker } = require("./refresh");
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Config
@@ -55,7 +56,9 @@ const CHINA_SERVERS = [
 ];
 
 function getChinaServer(areaId) {
-  return CHINA_SERVERS.find((s) => s.id === areaId) ?? CHINA_SERVERS[0];
+  const server = CHINA_SERVERS.find((s) => s.id === areaId);
+  if (!server) throw new Error("Unsupported server");
+  return server;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -81,6 +84,7 @@ function createLzyumiSignature() {
 async function lzyumiFetch(url) {
   const res = await axios.get(url, {
     timeout: LZYUMI_TIMEOUT_MS,
+    maxRedirects: 0,
     headers: {
       Accept: "application/json, text/plain, */*",
       Referer: "https://a.2025lol.top/",
@@ -90,35 +94,19 @@ async function lzyumiFetch(url) {
   return res.data;
 }
 
-async function lookupProfile(riotName, areaId) {
+async function fetchInfo({ nickname, areaId, openId, allCount, filter }) {
   const server = getChinaServer(areaId);
   const { lzyumiSign, signStr } = createLzyumiSignature();
   // lzyumi requires # to be encoded as *~*~* (not %23)
-  const encodedNick = encodeURIComponent(riotName.replace(/#/g, "*~*~*"));
+  const encodedNick = encodeURIComponent(nickname.replace(/#/g, "*~*~*"));
   const url =
-    `${LZYUMI_BASE}?nickname=${encodedNick}&allCount=10` +
+    `${LZYUMI_BASE}?nickname=${encodedNick}&allCount=${allCount}` +
     `&areaId=${server.id}&areaName=${encodeURIComponent(server.name)}` +
-    `&seleMe=1&filter=1&openId=&lzyumiSign=${lzyumiSign}&signStr=${signStr}`;
+    `&seleMe=1&filter=${filter}&openId=${encodeURIComponent(openId)}&lzyumiSign=${lzyumiSign}&signStr=${signStr}`;
   return lzyumiFetch(url);
 }
 
-async function fetchRankedGames(riotName, areaId) {
-  const server = getChinaServer(areaId);
-  async function fetchFilter(filter) {
-    const { lzyumiSign, signStr } = createLzyumiSignature();
-    const encodedNick = encodeURIComponent(riotName.replace(/#/g, "*~*~*"));
-    const url =
-      `${LZYUMI_BASE}?nickname=${encodedNick}&allCount=20` +
-      `&areaId=${server.id}&areaName=${encodeURIComponent(server.name)}` +
-      `&seleMe=1&filter=${filter}&openId=&lzyumiSign=${lzyumiSign}&signStr=${signStr}`;
-    const res = await lzyumiFetch(url);
-    return Array.isArray(res.data) ? res.data : [];
-  }
-  const [soloGames, flexGames] = await Promise.all([fetchFilter(2), fetchFilter(3)]);
-  return { soloGames, flexGames };
-}
-
-async function fetchRecentStat(openId, areaId) {
+async function fetchRecent({ openId, areaId }) {
   const { lzyumiSign, signStr } = createLzyumiSignature();
   const url =
     `${LZYUMI_BASE}/getPlayerRecentStat?openId=${encodeURIComponent(openId)}` +
@@ -126,253 +114,16 @@ async function fetchRecentStat(openId, areaId) {
   return lzyumiFetch(url);
 }
 
-// Strip Unicode bidirectional control characters that can be embedded in user-supplied
-// Riot names/tags. Keeps intentional chars like U+FFA0 (Halfwidth Hangul Filler).
-function sanitize(str) {
-  if (!str) return str;
-  return str.replace(/[\u2066\u2067\u2068\u2069\u202A-\u202E\u200B\u200C\u200D\uFEFF]/g, "").trim();
-}
-
-function normalizeRiotId(name, tag) {
-  return `${sanitize(name)}#${sanitize(tag)}`.toLowerCase();
-}
-
-async function lookupProfileWithFallback(riotName, riotTag, areaId) {
-  // Sanitize first – strip any invisible control chars from stored values
-  // Also strip any leading # from the tag (some DB entries store e.g. "#36614")
-  const cleanName = sanitize(riotName);
-  const cleanTag  = sanitize(riotTag)?.replace(/^#+/, "");
-
-  // Mirror the website's lookupLzyumiIdentity: try plain name first, then name#tag.
-  // lzyumi often resolves on the plain name but not the full Riot ID.
-  const candidates = Array.from(
-    new Set([cleanName, cleanTag ? `${cleanName}#${cleanTag}` : null].filter(Boolean))
-  );
-
-  let fallback = null;
-  for (const candidate of candidates) {
-    const raw = await lookupProfile(candidate, areaId);
-    const resolvedName = raw?.battleInfo?.nameInfoNew;
-    const openId = raw?.battleInfo?.openId;
-
-    if (!raw?.battleInfo || !openId || !resolvedName) {
-      console.warn(`[refresh] ⚠ lookup "${candidate}" → no battleInfo. Full response:`, JSON.stringify(raw));
-      fallback = fallback ?? { found: false, raw };
-      continue;
-    }
-
-    // If we have a tag, verify it matches
-    if (cleanTag) {
-      const resolved = resolvedName.trim().toLowerCase();
-      const expected = normalizeRiotId(cleanName, cleanTag);
-      if (resolved !== expected) {
-        fallback = fallback ?? { found: false, raw, mismatch: `expected "${expected}", got "${resolved}"` };
-        continue;
-      }
-    }
-
-    return { found: true, raw };
-  }
-
-  return fallback ?? { found: false, raw: null };
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Refresh a single profile
-// ─────────────────────────────────────────────────────────────────────────────
-
-async function refreshProfile(pool, profile) {
-  const { id, displayName, riotName, riotTag, openId: storedOpenId, chinaServerId } = profile;
-  const cleanRiotTag = riotTag?.replace(/^#+/, "");
-  const lookupName = cleanRiotTag ? `${riotName}#${cleanRiotTag}` : riotName;
-
-  // Mirror website's lookupLzyumiIdentity: try plain name first, then name#tag
-  const [lookupResult, rankedResult] = await Promise.allSettled([
-    lookupProfileWithFallback(riotName, riotTag, chinaServerId),
-    fetchRankedGames(lookupName, chinaServerId),
-  ]);
-
-  // Both hard-failed – bump timestamp only so we don't retry in the next poll
-  if (lookupResult.status === "rejected" && rankedResult.status === "rejected") {
-    await pool.query(
-      `UPDATE "AccountProfile" SET "lzyumiLastLookupAt" = NOW() WHERE id = $1`,
-      [id],
-    );
-    return { ok: false, reason: "all_lzyumi_calls_failed", detail: lookupResult.reason?.message };
-  }
-
-  // ── Resolve openId + validate identity ────────────────────────────────────
-  let openId = storedOpenId || null;
-  let validRawProfile = null;
-
-  if (lookupResult.status === "fulfilled") {
-    const { found, raw, mismatch } = lookupResult.value;
-    if (found && raw) {
-      validRawProfile = raw;
-      const freshOpenId = raw?.battleInfo?.openId;
-      if (freshOpenId) openId = freshOpenId;
-    } else if (mismatch) {
-      console.warn(`[refresh] ⚠ ${displayName}: identity mismatch – ${mismatch}`);
-    } else {
-      console.warn(`[refresh] ⚠ ${displayName}: not found on lzyumi (code=${raw?.code})`);
-    }
-  } else {
-    console.warn(`[refresh] ⚠ ${displayName}: lookup threw – ${lookupResult.reason?.message}`);
-  }
-
-  if (rankedResult.status === "fulfilled") {
-    const { soloGames, flexGames } = rankedResult.value;
-    if (soloGames.length === 0 && flexGames.length === 0) {
-      console.warn(`[refresh] ⚠ ${displayName}: ranked games returned empty arrays`);
-    }
-  } else {
-    console.warn(`[refresh] ⚠ ${displayName}: ranked games rejected – ${rankedResult.reason?.message}`);
-  }
-
-  // ── Fetch recent stat (needs openId) ──────────────────────────────────────
-  let recentStat = null;
-  if (openId) {
-    try {
-      const rs = await fetchRecentStat(openId, chinaServerId);
-      if (rs?.data) recentStat = rs;
-    } catch (err) {
-      console.warn(`[refresh] Recent stat failed for ${displayName}: ${err.message}`);
-    }
-  }
-
-  // ── Build UPDATE ──────────────────────────────────────────────────────────
-  const sets = ['"lzyumiLastLookupAt" = NOW()'];
-  const values = [];
-  let p = 1;
-
-  if (openId && openId !== storedOpenId) {
-    sets.push(`"openId" = $${p++}`);
-    values.push(openId);
-  }
-
-  if (validRawProfile) {
-    sets.push(`"lzyumiRawProfile" = $${p++}`);
-    values.push(JSON.stringify(validRawProfile));
-
-    // Extract rank tier from mapOneInfoList
-    const mapRows = Array.isArray(validRawProfile.battleInfo?.mapOneInfoList)
-      ? validRawProfile.battleInfo.mapOneInfoList.filter((r) => r.tier && r.tier !== "-")
-      : [];
-    if (mapRows.length > 0) {
-      // Prefer Solo/Duo (单双排)
-      const rankRow = mapRows.find((r) => r.type?.includes("\u5355\u53cc\u6392")) ?? mapRows[0];
-      sets.push(`"currentRank" = $${p++}`);
-      values.push(rankRow?.tier ?? null);
-    }
-  }
-
-  if (
-    rankedResult.status === "fulfilled" &&
-    (rankedResult.value.soloGames.length > 0 || rankedResult.value.flexGames.length > 0)
-  ) {
-    sets.push(`"lzyumiRankedGames" = $${p++}`);
-    values.push(JSON.stringify(rankedResult.value));
-  }
-
-  if (recentStat) {
-    sets.push(`"lzyumiRecentStat" = $${p++}`);
-    values.push(JSON.stringify(recentStat));
-  }
-
-  values.push(id);
-  await pool.query(
-    `UPDATE "AccountProfile" SET ${sets.join(", ")} WHERE id = $${p}`,
-    values,
-  );
-
-  return {
-    ok: true,
-    gotProfile: !!validRawProfile,
-    gotRecentStat: !!recentStat,
-    rankedGames:
-      rankedResult.status === "fulfilled"
-        ? rankedResult.value.soloGames.length + rankedResult.value.flexGames.length
-        : 0,
-  };
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Batch runner
-// ─────────────────────────────────────────────────────────────────────────────
-
-async function runBatch(pool) {
-  const staleBefore = new Date(Date.now() - REFRESH_STALE_MS);
-
-  const { rows: profiles } = await pool.query(
-    `SELECT id, "displayName", "riotName", "riotTag", "openId", "chinaServerId"
-       FROM "AccountProfile"
-      WHERE "accountStatus"      = 'ACTIVE'
-        AND "verificationStatus" = 'VERIFIED'
-        AND "riotName"           != ''
-        AND "chinaServerId"       IS NOT NULL
-        AND (
-          "lzyumiLastLookupAt" IS NULL
-          OR "lzyumiLastLookupAt" < $1
-          OR "lzyumiRawProfile"  IS NULL
-        )
-      ORDER BY
-        CASE WHEN "lzyumiRawProfile" IS NULL THEN 0 ELSE 1 END ASC,
-        "lzyumiLastLookupAt" ASC NULLS FIRST
-      LIMIT $2`,
-    [staleBefore, BATCH_SIZE],
-  );
-
-  if (profiles.length === 0) {
-    console.log("[refresh] All profiles are fresh – nothing to do.");
-    return { checked: 0, refreshed: 0, failed: 0 };
-  }
-
-  console.log(`[refresh] Processing ${profiles.length} stale profile(s)...`);
-  let refreshed = 0;
-  let failed = 0;
-
-  for (const profile of profiles) {
-    try {
-      const result = await refreshProfile(pool, profile);
-      if (result.ok) {
-        console.log(
-          `[refresh] ✓ ${profile.displayName} ` +
-            `(${profile.riotName}#${profile.riotTag || ""}) ` +
-            `profile=${result.gotProfile} stat=${result.gotRecentStat} ranked=${result.rankedGames}`,
-        );
-        refreshed++;
-      } else {
-        console.log(`[refresh] ✗ ${profile.displayName}: ${result.reason} ${result.detail || ""}`);
-        failed++;
-      }
-    } catch (err) {
-      console.error(`[refresh] ✗ ${profile.displayName} threw:`, err.message);
-      failed++;
-      // Bump timestamp so we don't retry this in the very next poll
-      try {
-        await pool.query(
-          `UPDATE "AccountProfile" SET "lzyumiLastLookupAt" = NOW() WHERE id = $1`,
-          [profile.id],
-        );
-      } catch {
-        // suppress secondary error
-      }
-    }
-
-    // Rate-limit: don't hammer lzyumi
-    await new Promise((r) => setTimeout(r, DELAY_BETWEEN_MS));
-  }
-
-  console.log(`[refresh] Batch done – refreshed=${refreshed} failed=${failed}`);
-  return { checked: profiles.length, refreshed, failed };
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
+const { runBatch } = createWorker({
+  fetchInfo, fetchRecent, areaIds: CHINA_SERVERS.map(server => server.id),
+  staleMs: REFRESH_STALE_MS, batchSize: BATCH_SIZE, delayMs: DELAY_BETWEEN_MS,
+});
 // Lock-guard (prevents overlapping batches if a poll fires while one is running)
 // ─────────────────────────────────────────────────────────────────────────────
 
 let isRunning = false;
 let lastRunAt = null;
+let lastSuccessfulRefreshAt = null;
 let lastResult = null;
 
 async function runWithLock(pool) {
@@ -384,10 +135,12 @@ async function runWithLock(pool) {
   try {
     lastRunAt = new Date().toISOString();
     lastResult = await runBatch(pool);
+    if (lastResult.lastSavedAt) lastSuccessfulRefreshAt = lastResult.lastSavedAt;
+    console.log("[refresh] Batch finished", lastResult);
     return lastResult;
-  } catch (err) {
-    console.error("[refresh] Unhandled batch error:", err.message);
-    lastResult = { error: err.message };
+  } catch {
+    console.error("[refresh] Batch unavailable.");
+    lastResult = { error: "batch_unavailable" };
     return lastResult;
   } finally {
     isRunning = false;
@@ -405,7 +158,7 @@ function startHttpServer(pool) {
     // POST /refresh → manual trigger
     if (req.method === "POST" && req.url === "/refresh") {
       console.log("[refresh] Manual trigger via HTTP POST /refresh");
-      runWithLock(pool).then((r) => console.log("[refresh] Manual run complete:", r));
+      void runWithLock(pool);
       res.writeHead(202);
       res.end(JSON.stringify({ ok: true, message: "Refresh triggered." }));
       return;
@@ -419,6 +172,7 @@ function startHttpServer(pool) {
         service: "ecl-refresh-worker",
         isRunning,
         lastRunAt,
+        lastSuccessfulRefreshAt,
         lastResult,
         config: {
           pollIntervalMinutes: POLL_INTERVAL_MS / 60000,
@@ -458,17 +212,20 @@ const pool = new Pool({
   ssl: sslEnabled ? { rejectUnauthorized: false } : false,
   max: 3,
   idleTimeoutMillis: 30000,
+  connectionTimeoutMillis: 10000,
+  statement_timeout: 15000,
+  lock_timeout: 5000,
 });
 
-pool.on("error", (err) => {
-  console.error("[refresh] Postgres pool error:", err.message);
+pool.on("error", () => {
+  console.error("[refresh] Postgres pool error.");
 });
 
 // Test DB connection on startup
 pool.query("SELECT 1").then(() => {
   console.log("[refresh] ✓ Postgres connected.");
-}).catch((err) => {
-  console.error("[refresh] ✗ Postgres connection failed:", err.message);
+}).catch(() => {
+  console.error("[refresh] Postgres connection failed.");
   process.exit(1);
 });
 
