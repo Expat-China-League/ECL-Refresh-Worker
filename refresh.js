@@ -1,7 +1,7 @@
 "use strict";
 
 const { setTimeout: sleep } = require("node:timers/promises");
-const { buildSnapshot } = require("./snapshot");
+const { buildSnapshot, SnapshotError } = require("./snapshot");
 
 const MAX_FETCH_MS = 5 * 60_000;
 
@@ -67,7 +67,7 @@ function createWorker({ fetchInfo, fetchRecent, areaIds, staleMs, batchSize, del
     for (const [key, until] of retries) if (until <= start) retries.delete(key);
     const { rows } = await pool.query(selectDue, [areaIds, staleMs, [...retries.keys()], batchSize]);
     const result = { checked: rows.length, refreshed: 0, failed: 0, skipped: 0,
-      withRecent: 0, withoutRecent: 0, lastSavedAt: null,
+      withRecent: 0, withoutRecent: 0, lastSavedAt: null, failureReasons: {},
       failures: { profile: 0, solo: 0, flex: 0, ranks: 0, recent: 0, expired: 0, storage: 0 } };
     for (const [index, target] of rows.entries()) {
       if (index && delayMs) await sleep(delayMs);
@@ -93,8 +93,11 @@ function createWorker({ fetchInfo, fetchRecent, areaIds, staleMs, batchSize, del
         result.lastSavedAt = saved.rows[0].savedAt;
         if (snapshot.recentStat) result.withRecent++;
         else result.withoutRecent++;
-      } catch {
+      } catch (error) {
         retries.set(target.id + ":" + target.revision, now() + retryMs);
+        const reason = error instanceof SnapshotError ? error.reason :
+          stage === "storage" || stage === "expired" ? stage : "unexpected";
+        result.failureReasons[reason] = (result.failureReasons[reason] ?? 0) + 1;
         result.failures[stage]++;
         result.failed++;
       }
