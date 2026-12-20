@@ -4,8 +4,27 @@ function record(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function check(condition) {
-  if (!condition) throw new Error("Unverified refresh response");
+class SnapshotError extends Error {
+  constructor(reason) {
+    super("Unverified refresh response");
+    this.reason = reason;
+  }
+}
+
+function check(condition, reason = "invalidData") {
+  if (!condition) throw new SnapshotError(reason);
+}
+
+// Keep transport diagnostics independent of provider messages, URLs and payloads.
+async function request(fetchInfo, input) {
+  try {
+    return await fetchInfo(input);
+  } catch (error) {
+    if (["ECONNABORTED", "ETIMEDOUT"].includes(error?.code)) throw new SnapshotError("timeout");
+    if (error?.response?.status === 429) throw new SnapshotError("rateLimited");
+    if (error?.response?.status) throw new SnapshotError("httpError");
+    throw new SnapshotError("transport");
+  }
 }
 
 function part(value) {
@@ -28,37 +47,39 @@ function fields(row, names) {
 function identity(target) {
   const name = part(target.riotName);
   const tag = part(target.riotTag).replace(/^#+/, "").trim();
-  check(key(name) && key(tag) && !name.includes("#") && !tag.includes("#"));
-  check(typeof target.openId === "string" && /^\S{1,256}$/u.test(target.openId));
-  check(Number.isSafeInteger(target.chinaServerId) && target.chinaServerId > 0);
+  check(key(name) && key(tag) && !name.includes("#") && !tag.includes("#"), "binding");
+  check(typeof target.openId === "string" && /^\S{1,256}$/u.test(target.openId), "binding");
+  check(Number.isSafeInteger(target.chinaServerId) && target.chinaServerId > 0, "binding");
   return { name, full: name + "#" + tag, areaId: target.chinaServerId, openId: target.openId };
 }
 
 function checkScope(row, account) {
   check(record(row));
   for (const field of ["areaId", "area", "translateAreaId"]) {
-    if (row[field] != null) check(row[field] === account.areaId || row[field] === String(account.areaId));
+    if (row[field] != null) check(row[field] === account.areaId || row[field] === String(account.areaId), "identityConflict");
   }
   for (const field of ["openId", "openIdNow"]) {
-    if (row[field] != null) check(row[field] === account.openId);
+    if (row[field] != null) check(row[field] === account.openId, "identityConflict");
   }
-  if (row.nameInfoNew != null) check(key(row.nameInfoNew) === key(account.full));
+  if (row.nameInfoNew != null) check(key(row.nameInfoNew) === key(account.full), "identityConflict");
   for (const field of ["private", "isPrivate", "hidden", "isHidden", "historyHidden"]) {
-    if (row[field] != null) check([false, 0, "0", "false"].includes(row[field]));
+    if (row[field] != null) check([false, 0, "0", "false"].includes(row[field]), "visibility");
   }
   for (const field of ["visibility", "historyVisibility", "identityVisibility"]) {
-    if (row[field] != null) check(key(row[field]) === "public");
+    if (row[field] != null) check(key(row[field]) === "public", "visibility");
   }
-  check(!["private", "hidden", "non_public", "不公开", "私密"].includes(key(row.publicInfo)));
+  check(!["private", "hidden", "non_public", "不公开", "私密"].includes(key(row.publicInfo)), "visibility");
 }
 
 function verified(response, account) {
-  check(response?.code === 1 || response?.code === "1");
+  check(response?.code != null, "invalidEnvelope");
+  check(response.code === 1 || response.code === "1", "providerRefusal");
   checkScope(response, account);
   const info = response.battleInfo;
+  check(record(info), "unresolved");
   checkScope(info, account);
-  check(info.openId === account.openId && info.areaId != null && key(info.nameInfoNew) === key(account.full));
-  check(Array.isArray(response.data));
+  check(info.openId === account.openId && info.areaId != null && key(info.nameInfoNew) === key(account.full), "missingIdentity");
+  check(Array.isArray(response.data), "missingHistory");
 }
 
 function queueKind(type) {
@@ -166,7 +187,8 @@ function gamesFor(rows, account, filter, previous, byId) {
     if ((account.areaId === 31 && filter === 3 && message === "这人最近在峡谷之巅没有相关战绩，请重新筛选！！！") ||
         (account.areaId === 1 && filter === 2 && message === "这人最近在艾欧尼亚没有相关战绩，请重新筛选！！！")) rows = [];
   }
-  check(rows.length <= (filter === 1 ? 10 : 20) && (rows.length || !previous));
+  check(rows.length <= (filter === 1 ? 10 : 20), "oversizedHistory");
+  check(rows.length || !previous, "lostHistory");
   const seen = new Set();
   return rows.map(card => {
     checkScope(card, account);
@@ -210,7 +232,7 @@ async function buildSnapshot(target, { fetchInfo, fetchRecent, onSection = () =>
   const account = identity(target);
   const { name, full, areaId, openId } = account;
   const lookup = (nickname, filter, id = "") =>
-    fetchInfo({ nickname, openId: id, areaId, filter, allCount: filter === 1 ? 10 : 20 });
+    request(fetchInfo, { nickname, openId: id, areaId, filter, allCount: filter === 1 ? 10 : 20 });
   let profile = await lookup(name, 1);
   // Only an explicit miss permits another spelling. Stop on provider
   // refusal, throttling, malformed data or an identity conflict.
@@ -243,8 +265,8 @@ async function buildSnapshot(target, { fetchInfo, fetchRecent, onSection = () =>
   // Recent statistics are optional for a profile without them. Never erase
   // verified data or attach the new observation time to an older supplement.
   const state = recentStat?.data.recentState;
-  if (target.hadKda) check(state?.kda != null);
-  if (target.hadChampions) check(state?.common_use_champions.length);
+  if (target.hadKda) check(state?.kda != null, "lostRecent");
+  if (target.hadChampions) check(state?.common_use_champions.length, "lostRecent");
   return {
     rawProfile: { _eclSnapshotVersion: 2, battleInfo: { mapOneInfoList: ranks.rows }, data },
     rankedGames: { _eclSnapshotVersion: 2, soloGames, flexGames },
@@ -253,4 +275,4 @@ async function buildSnapshot(target, { fetchInfo, fetchRecent, onSection = () =>
   };
 }
 
-module.exports = { buildSnapshot };
+module.exports = { buildSnapshot, SnapshotError };

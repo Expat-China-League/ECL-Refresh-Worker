@@ -16,7 +16,7 @@ A failed attempt leaves the profile and its last successful time unchanged. The 
 
 `GET /` reports the latest batch start (`lastRunAt`) and latest confirmed save in this process (`lastSuccessfulRefreshAt`). The latter starts at null. A failed or empty batch leaves it unchanged. The per-profile timestamp in PostgreSQL survives restarts. Earlier timestamps cannot establish which sections were delivered and are never backfilled.
 
-`lastResult` contains aggregate counts. A skipped row changed before publication. Failures are grouped by processing stage. `withRecent` and `withoutRecent` count successful saves only. A database connection loss during an update can leave the outcome unknown. Check the stored snapshot before interpreting a missing acknowledgement.
+`lastResult` contains aggregate counts. A skipped row changed before publication. Each failure contributes once to `failures` by processing stage and once to `failureReasons` by cause. Only observed categories appear. These counters contain no upstream message, request URL or player identifiers. `withRecent` and `withoutRecent` count successful saves only. A database connection loss during an update can leave the outcome unknown. Check the stored snapshot before interpreting a missing acknowledgement.
 
 ## Tests
 
